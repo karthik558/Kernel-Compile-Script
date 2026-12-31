@@ -11,7 +11,10 @@ AK_BRANCH=sweet
 DEST="$ROOT/output"
 DEFCONFIG=vendor/sweet_user_defconfig
 LOG=$DEST/logs
-BOOT=$SRC/out/arch/arm64/boot
+OUT=out
+SUFFIX=
+BOOT=$SRC/$OUT/arch/arm64/boot
+source "$SRC/scripts/sweet-variants.sh" || exit 1
 # Detect online CPUs and usable RAM; reserve 2 GiB for Ubuntu and estimate 1.25 GiB/job.
 resource_detect(){
   local mem_kb reserve_kb per_job_kb ram_jobs
@@ -108,8 +111,8 @@ preflight(){
   return 0
 }
 runmake(){ (cd "$SRC" && make "${FLAGS[@]}" "$@"); }
-invalidate(){ rm -f "$SRC/out/.meraki-build-ok" "$SRC/out/.ryzen-build-ok"; }
-config(){ preflight && invalidate && runmake "$DEFCONFIG"; }
+invalidate(){ rm -f "$SRC/$OUT/.meraki-build-ok" "$SRC/$OUT/.ryzen-build-ok"; }
+config(){ preflight && invalidate && sweet_configure; }
 repair_rosetta(){
   local answer
   [[ -d /var/cache/prlrosettad ]] || { echo "No Parallels Rosetta AOT cache directory found."; return 1; }
@@ -126,11 +129,10 @@ build(){
   invalidate || return 1
   if ! preflight > "$log" 2>&1; then cat "$log"; return 1; fi
   cat "$log"
-  if [[ ! -f "$SRC/out/.config" || "$SRC/arch/arm64/configs/vendor/sweet_user_defconfig" -nt "$SRC/out/.config" ]]; then
-    runmake "$DEFCONFIG" 2>&1 | tee -a "$log" || return 1
-  fi
+  sweet_prepare_config 2>&1 | tee -a "$log" || return 1
   if time runmake -j"$JOBS" 2>&1 | tee -a "$log"; then
-    touch "$SRC/out/.ryzen-build-ok" || return 1
+    sweet_config_matches "$SRC/$OUT/.config" || return 1
+    touch "$SRC/$OUT/.ryzen-build-ok" || return 1
     echo "Build succeeded: $log"
   else echo "Build failed: $log"; return 1; fi
 }
@@ -160,12 +162,12 @@ package_kernel(){
 package_impl(){ (
   local zipname=$1 a tmp tree
   [[ -s "$BOOT/Image.gz" && -s "$BOOT/dtbo.img" ]] || { echo "Missing kernel artifacts"; exit 1; }
-  if [[ ! -s "$SRC/out/include/config/kernel.release" ]] || ! grep -qi 'RyZeN' "$SRC/out/include/config/kernel.release"; then
+  if [[ ! -s "$SRC/$OUT/include/config/kernel.release" ]] || ! grep -qi 'RyZeN' "$SRC/$OUT/include/config/kernel.release"; then
     echo "WARNING: Existing compiled kernel release is not verified as RyZeN. Packaging does not rename the kernel binary."
     read -r -p "Package anyway? [y/N] " a || exit 1
     [[ "$a" = y || "$a" = Y ]] || exit 1
   fi
-  if [[ ! -f "$SRC/out/.ryzen-build-ok" ]]; then
+  if [[ ! -f "$SRC/$OUT/.ryzen-build-ok" ]]; then
     read -r -p "Package existing artifacts from a known successful build? [y/N] " a || exit 1
     [[ "$a" = y || "$a" = Y ]] || exit 1
   fi
@@ -173,6 +175,7 @@ package_impl(){ (
   [[ ! -e "$zipname" ]] || { echo "ZIP already exists: $zipname"; exit 1; }
   tmp=$(mktemp -d "$DEST/.package.XXXXXX") || exit 1
   trap 'rm -rf -- "$tmp"' EXIT
+  sweet_verify_image "$tmp/image.config" || exit 1
   tree="$tmp/tree"
   mkdir "$tree" || exit 1
   if [[ -n "${clean_ak_rev:-}" ]]; then
@@ -187,8 +190,8 @@ package_impl(){ (
   find "$BOOT/dts" -name '*.dtb' -exec cat {} + > "$tree/dtb" || exit 1
   [[ -s "$tree/dtb" ]] || { echo "Missing DTBs"; exit 1; }
   sed -i -e 's/is_slot_device=0/is_slot_device=auto/g' \
-    -e 's/^kernel\.string=.*/kernel.string=RyZeN by KARTHIK LAL/' "$tree/anykernel.sh" || exit 1
-  grep -qxF 'kernel.string=RyZeN by KARTHIK LAL' "$tree/anykernel.sh" || { echo "AnyKernel3 branding field missing"; exit 1; }
+    -e "s/^kernel\.string=.*/kernel.string=RyZeN$SUFFIX by KARTHIK LAL/" "$tree/anykernel.sh" || exit 1
+  grep -qxF "kernel.string=RyZeN$SUFFIX by KARTHIK LAL" "$tree/anykernel.sh" || { echo "AnyKernel3 branding field missing"; exit 1; }
   (cd "$tree" && zip -qr9 "$tmp/package.zip" . -x '.git*' 'README.md' '*placeholder') || exit 1
   unzip -tq "$tmp/package.zip" || exit 1
   mv -n -- "$tmp/package.zip" "$zipname" || exit 1
@@ -211,7 +214,7 @@ timed_package(){
   local tick=$SECONDS rc=0 target
   local label=
   [[ "${RYZEN_PAYLOAD:-xz}" != xz ]] || label=XZ-
-  target="$DEST/RyZeN-Sweet-$(date +%Y%m%d-%H%M%S).zip"
+  target="$DEST/RyZeN-Sweet$SUFFIX-$(date +%Y%m%d-%H%M%S).zip"
   local package_log
   package_log=$(mktemp "$LOG/package-$(date +%Y%m%d-%H%M%S)-XXXXXX.log") || return 1
   PACKAGE_LOG=$package_log
@@ -222,7 +225,7 @@ timed_package(){
 }
 clean_and_build(){
   local clean_ak_rev
-  preflight && prepare_clean_package && rm -rf -- "$SRC/out" && timed_build && timed_package
+  preflight && prepare_clean_package && rm -rf -- "$SRC/$OUT" && timed_build && timed_package
 }
 build_and_package(){ ensure_anykernel && timed_build && timed_package; }
 # Telegram is opt-in. Credentials stay outside the kernel repository and scripts.
@@ -356,7 +359,7 @@ tg_finish(){
     size=$(du -h "$PACKAGE_FILE" | cut -f1)
     times+=$'\n'"<b>Artifact:</b> <code>$(tg_escape "${PACKAGE_FILE##*/}")</code>"$'\n'"<b>ZIP size:</b> $(tg_escape "$size") · Integrity verified"
   fi
-  msg=$(printf '<b>%s</b>\n\n<b>Device:</b> Xiaomi Sweet (ARM64)\n<b>Action:</b> %s\n<b>Branch / commit:</b> <code>%s / %s</code>\n<b>Kernel release (out):</b> <code>%s</code>\n<b>Compiler:</b> %s\n<b>Jobs:</b> %s\n\n<b>Started:</b> %s\n<b>Finished:</b> %s\n<b>Total time:</b> %s%s\n\n<i>RyZeN by KARTHIK LAL</i>' "$headline" "$(tg_escape "$action")" "$(tg_escape "$branch")" "$(tg_escape "$commit")" "$(tg_escape "$release")" "$(tg_escape "$KBUILD_COMPILER_STRING")" "$JOBS" "$(tg_escape "$started")" "$(tg_escape "$finished")" "$(duration "$elapsed")" "$times")
+  msg=$(printf '<b>%s</b>\n\n<b>Device:</b> Xiaomi Sweet (ARM64)\n<b>Action:</b> %s\n<b>Branch / commit:</b> <code>%s / %s</code>\n<b>Kernel release:</b> <code>%s</code>\n<b>Compiler:</b> %s\n<b>Jobs:</b> %s\n\n<b>Started:</b> %s\n<b>Finished:</b> %s\n<b>Total time:</b> %s%s\n\n<i>RyZeN by KARTHIK LAL</i>' "$headline" "$(tg_escape "$action")" "$(tg_escape "$branch")" "$(tg_escape "$commit")" "$(tg_escape "$release")" "$(tg_escape "$KBUILD_COMPILER_STRING")" "$JOBS" "$(tg_escape "$started")" "$(tg_escape "$finished")" "$(duration "$elapsed")" "$times")
   tg_message "$msg" || true
   # Upload only the ZIP generated by this successful operation, never a stale package.
   if (( rc == 0 )) && [[ -n "$PACKAGE_FILE" ]]; then
@@ -382,11 +385,11 @@ run_operation(){
   if (( rc == 0 )); then status=SUCCESS; color=$'\033[1;32m'; else status="FAILED / CANCELLED (exit $rc)"; color=$'\033[1;31m'; fi
   branch=$(git -c safe.directory="$SRC" -C "$SRC" rev-parse --abbrev-ref HEAD 2>/dev/null || printf 'unknown')
   commit=$(git -c safe.directory="$SRC" -C "$SRC" rev-parse --short HEAD 2>/dev/null || printf 'unknown')
-  release=$(cat "$SRC/out/include/config/kernel.release" 2>/dev/null || printf 'not available')
+  release=$(cat "$SRC/$OUT/include/config/kernel.release" 2>/dev/null || printf 'not available')
   report=$(mktemp "$LOG/summary-$(date +%Y%m%d-%H%M%S)-XXXXXX.txt") || report=''
   summary=$(
     printf '%s\n' '============================================================' '                 RyZeN KERNEL BUILD SUMMARY' '============================================================'
-    printf '%-19s : %s\n' 'Status' "$status" 'Action' "$action" 'Developer label' 'KARTHIK LAL' 'Device' 'Xiaomi Sweet (ARM64)' 'Branch / commit' "$branch / $commit" 'Kernel release (out)' "$release" 'Defconfig' 'vendor/sweet_user_defconfig' 'Compiler' "$KBUILD_COMPILER_STRING" 'Host compiler' '/usr/bin/gcc (native ARM64)' 'Build jobs' "$JOBS" 'Detected CPUs' "$MAX_JOBS" 'Detected RAM' "$(awk '/MemTotal:/{printf "%.1f GiB", $2/1048576}' /proc/meminfo)" 'Auto job recommendation' "$AUTO_JOBS" 'CCACHE stats log' "$CCACHE_STATS_FILE" 'Started' "$started" 'Finished' "$finished" 'Total elapsed' "$(duration "$elapsed")"
+    printf '%-19s : %s\n' 'Status' "$status" 'Action' "$action" 'Developer label' 'KARTHIK LAL' 'Device' 'Xiaomi Sweet (ARM64)' 'Branch / commit' "$branch / $commit" 'Kernel release' "$release" 'Defconfig' 'vendor/sweet_user_defconfig' 'Compiler' "$KBUILD_COMPILER_STRING" 'Host compiler' '/usr/bin/gcc (native ARM64)' 'Build jobs' "$JOBS" 'Detected CPUs' "$MAX_JOBS" 'Detected RAM' "$(awk '/MemTotal:/{printf "%.1f GiB", $2/1048576}' /proc/meminfo)" 'Auto job recommendation' "$AUTO_JOBS" 'CCACHE stats log' "$CCACHE_STATS_FILE" 'Started' "$started" 'Finished' "$finished" 'Total elapsed' "$(duration "$elapsed")"
     if [[ -n "$BUILD_SECONDS" ]]; then printf '%-19s : %s\n' 'Build duration' "$(duration "$BUILD_SECONDS")"; fi
     if [[ -n "$PACKAGE_SECONDS" ]]; then printf '%-19s : %s\n' 'Packaging duration' "$(duration "$PACKAGE_SECONDS")"; fi
     printf '%-19s : %s\n' 'Kernel output' "$BOOT"
@@ -439,6 +442,7 @@ git_switch(){
   fi
   if [[ "$(kgit rev-parse HEAD)" != "$previous" ]]; then
     invalidate || return 1
+    ( OUT=out-ksu; invalidate ) || return 1
     echo "Different commit checked out. Use clean build (02) before packaging; CCACHE remains intact."
   fi
 }
@@ -498,7 +502,7 @@ git_panel(){
 }
 while true; do
   printf '\n=== RyZeN KERNEL DEVELOPMENT PANEL | SWEET | Ubuntu/Rosetta | Jobs: %s ===\n' "$JOBS"
-  printf '%s\n' '01 Incremental build + ZIP' '02 Clean build + ZIP (confirmation)' '03 Package existing kernel' '04 Build and package' '05 Generate defconfig' '06 Cache stats' '07 Latest log' '08 Resources' '09 Set jobs' '10 Clone AnyKernel3' '11 Git status' '12 Repair Rosetta AOT cache' '13 Check toolchain' '14 Show detected CPU/RAM recommendation' '15 Git management' '16 Telegram notifications' '00 Exit'
+  printf '%s\n' '01 Incremental build + ZIP' '02 Clean build + ZIP (confirmation)' '03 Package existing kernel' '04 Build and package' '05 Generate defconfig' '06 Cache stats' '07 Latest log' '08 Resources' '09 Set jobs' '10 Clone AnyKernel3' '11 Git status' '12 Repair Rosetta AOT cache' '13 Check toolchain' '14 Show detected CPU/RAM recommendation' '15 Git management' '16 Telegram notifications' '17 KernelSU Next incremental build + ZIP' '18 KernelSU Next clean build + ZIP (confirmation)' '19 Both variants + ZIPs (incremental)' '00 Exit'
   read -r -p 'Select: ' n || exit 0
   case "$n" in
     1|01) run_operation "Incremental kernel build + ZIP" build_and_package;;
@@ -508,7 +512,7 @@ while true; do
     5|05) run_operation "Generate defconfig" config;;
     6|06) ccache --show-stats;;
     7|07) log=$(find "$LOG" -maxdepth 1 -name 'build-*.log' | sort | tail -1); if [[ -n "$log" ]]; then tail -100 "$log"; else echo "No panel logs yet"; fi;;
-    8|08) uname -m; printf 'Detected CPUs: %s | RAM-based auto jobs: %s | Current jobs: %s\n' "$MAX_JOBS" "$AUTO_JOBS" "$JOBS"; free -h; df -h "$ROOT" "$DEST"; du -sh "$SRC/out" "$CCACHE_DIR" 2>/dev/null;;
+    8|08) uname -m; printf 'Detected CPUs: %s | RAM-based auto jobs: %s | Current jobs: %s\n' "$MAX_JOBS" "$AUTO_JOBS" "$JOBS"; free -h; df -h "$ROOT" "$DEST"; du -sh "$SRC/out" "$SRC/out-ksu" "$CCACHE_DIR" 2>/dev/null;;
     9|09) read -r -p "Jobs (1-$MAX_JOBS; auto recommendation $AUTO_JOBS): " j; if [[ "$j" =~ ^[1-9][0-9]{0,2}$ ]] && (( j <= MAX_JOBS )); then JOBS=$j; else echo "Invalid jobs"; fi;;
     10) ensure_anykernel;;
     11) git -c safe.directory="$SRC" -C "$SRC" status --short --branch;;
@@ -517,6 +521,9 @@ while true; do
     14) printf 'Online CPUs: %s\nAutomatic RAM-aware jobs: %s\nCurrent jobs: %s\n' "$MAX_JOBS" "$AUTO_JOBS" "$JOBS"; free -h;;
     15) git_panel;;
     16) tg_menu;;
+    17) sweet_ksu_build incremental;;
+    18) read -r -p 'Delete out-ksu and rebuild? Type CLEAN: ' a; [[ "$a" != CLEAN ]] || sweet_ksu_build clean;;
+    19) sweet_both_builds;;
     0|00) exit 0;;
     *) echo 'Invalid choice';;
   esac
