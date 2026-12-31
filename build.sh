@@ -60,6 +60,36 @@ ensure_anykernel(){
   [[ -f "$AK/anykernel.sh" ]] || { echo "Missing AnyKernel3 template: $AK/anykernel.sh"; return 1; }
   echo "AnyKernel3 ready: $AK_URL ($AK_BRANCH)"
 }
+# Check the release template before discarding a successful build. Use
+# the same commit throughout the clean build, even if the checkout changes.
+prepare_clean_package(){
+  local tool
+  ensure_anykernel || return 1
+  for tool in tar gzip zip unzip cmp sha256sum; do
+    command -v "$tool" >/dev/null || { echo "Missing packaging tool: $tool"; return 1; }
+  done
+  if ! GIT_TERMINAL_PROMPT=0 git -C "$AK" fetch --no-tags origin "refs/heads/$AK_BRANCH:refs/remotes/origin/$AK_BRANCH"; then
+    echo "WARNING: Could not refresh AnyKernel3. Using the last fetched $AK_BRANCH revision." >&2
+  fi
+  clean_ak_rev=$(git -C "$AK" rev-parse --verify "refs/remotes/origin/$AK_BRANCH^{commit}") || return 1
+  echo "Clean build uses AnyKernel3 origin/$AK_BRANCH at $clean_ak_rev (local edits excluded)"
+  case "${RYZEN_PAYLOAD:-xz}" in
+    gzip) return 0;;
+    xz) ;;
+    *) echo "RYZEN_PAYLOAD must be xz or gzip"; return 1;;
+  esac
+  (
+    local probe
+    probe=$(mktemp -d "$DEST/.xz-check.XXXXXX") || exit 1
+    trap 'rm -rf -- "$probe"' EXIT
+    git -C "$AK" archive "$clean_ak_rev" anykernel.sh tools/xz2gz | tar -x -C "$probe" || exit 1
+    grep -q '^restore_kernel()' "$probe/anykernel.sh" || exit 1
+    compress_kernel "$probe/anykernel.sh" | "$probe/tools/xz2gz" | gzip -dc | cmp - "$probe/anykernel.sh"
+  ) || { echo "AnyKernel3 XZ preflight failed. Existing output preserved."; return 1; }
+}
+compress_kernel(){
+  XZ_DEFAULTS= XZ_OPT= xz -T1 --check=crc32 --arm64 --lzma2=preset=8 -c "$1"
+}
 preflight(){
   local version host
   [[ "$(uname -m)" = aarch64 && "$(uname -s)" = Linux ]] || { echo "Run in the ARM64 Ubuntu VM, not macOS or an x86 shell."; return 1; }
@@ -104,6 +134,28 @@ build(){
     echo "Build succeeded: $log"
   else echo "Build failed: $log"; return 1; fi
 }
+# Keep the flash ZIP compatible with ordinary recovery unzip. Only the
+# kernel payload uses XZ. Exercise the actual ARM64 recovery binary here.
+package_kernel(){
+  local tree=$1 tmp=$2
+  case "${RYZEN_PAYLOAD:-xz}" in
+    gzip) cp "$BOOT/Image.gz" "$tree/" || return 1; return 0;;
+    xz) ;;
+    *) echo "RYZEN_PAYLOAD must be xz or gzip"; return 1;;
+  esac
+  [[ -x "$tree/tools/xz2gz" ]] && grep -q '^restore_kernel()' "$tree/anykernel.sh" ||
+    { echo "Sweet AnyKernel3 XZ support missing. Update the template or use RYZEN_PAYLOAD=gzip."; return 1; }
+  [[ ! -e "$tree/Image.gz" && ! -e "$tree/kernel.xz" && ! -e "$tree/Image.gz.part" ]] ||
+    { echo "Remove stale kernel payloads from the AnyKernel3 template."; return 1; }
+
+  echo "Compressing kernel with ARM64 XZ and verifying recovery conversion..."
+  gzip -dc "$BOOT/Image.gz" > "$tmp/original" || return 1
+  compress_kernel "$tmp/original" > "$tree/kernel.xz" || return 1
+  "$tree/tools/xz2gz" < "$tree/kernel.xz" > "$tmp/Image.gz.part" || return 1
+  gzip -dc "$tmp/Image.gz.part" | cmp - "$tmp/original" ||
+    { echo "Recovery kernel round trip failed."; return 1; }
+  (cd "$tmp" && sha256sum Image.gz.part) > "$tree/kernel.sha256" || return 1
+}
 # Critical packaging steps are checked explicitly, including when called with &&.
 package_impl(){ (
   local zipname=$1 a tmp tree
@@ -123,9 +175,15 @@ package_impl(){ (
   trap 'rm -rf -- "$tmp"' EXIT
   tree="$tmp/tree"
   mkdir "$tree" || exit 1
-  cp -a "$AK/." "$tree/" || exit 1
-  rm -rf -- "$tree/.git" || exit 1
-  cp "$BOOT/Image.gz" "$BOOT/dtbo.img" "$tree/" || exit 1
+  if [[ -n "${clean_ak_rev:-}" ]]; then
+    echo "Packaging AnyKernel3 $clean_ak_rev"
+    git -C "$AK" archive "$clean_ak_rev" | tar -x -C "$tree" || exit 1
+  else
+    cp -a "$AK/." "$tree/" || exit 1
+    rm -rf -- "$tree/.git" || exit 1
+  fi
+  package_kernel "$tree" "$tmp" || exit 1
+  cp "$BOOT/dtbo.img" "$tree/" || exit 1
   find "$BOOT/dts" -name '*.dtb' -exec cat {} + > "$tree/dtb" || exit 1
   [[ -s "$tree/dtb" ]] || { echo "Missing DTBs"; exit 1; }
   sed -i -e 's/is_slot_device=0/is_slot_device=auto/g' \
@@ -136,6 +194,7 @@ package_impl(){ (
   mv -n -- "$tmp/package.zip" "$zipname" || exit 1
   [[ ! -e "$tmp/package.zip" && -s "$zipname" ]] || { echo "ZIP was not saved; target may already exist."; exit 1; }
   echo "Saved: $zipname"
+  stat -c %s "$zipname" | awk '{printf "ZIP size %.2f MiB\n", $1/1048576}'
 ); }
 duration(){
   local t=$1
@@ -150,7 +209,9 @@ timed_build(){
 }
 timed_package(){
   local tick=$SECONDS rc=0 target
-  target="$DEST/RyZeN-Sweet-$(date +%Y%m%d-%H%M%S).zip"
+  local label=
+  [[ "${RYZEN_PAYLOAD:-xz}" != xz ]] || label=XZ-
+  target="$DEST/RyZeN-Sweet-${label}$(date +%Y%m%d-%H%M%S).zip"
   local package_log
   package_log=$(mktemp "$LOG/package-$(date +%Y%m%d-%H%M%S)-XXXXXX.log") || return 1
   PACKAGE_LOG=$package_log
@@ -159,10 +220,15 @@ timed_package(){
   if (( rc == 0 )); then PACKAGE_FILE=$target; fi
   return "$rc"
 }
-clean_and_build(){ preflight && ensure_anykernel && rm -rf -- "$SRC/out" && timed_build && timed_package; }
+clean_and_build(){
+  local clean_ak_rev
+  preflight && prepare_clean_package && rm -rf -- "$SRC/out" && timed_build && timed_package
+}
 build_and_package(){ ensure_anykernel && timed_build && timed_package; }
 # Telegram is opt-in. Credentials stay outside the kernel repository and scripts.
 TG_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/ryzen/telegram.conf"
+TG_DEFAULT_CHAT='-1002529827551'
+TG_DEFAULT_TOPIC='34881'
 tg_valid(){
   [[ "$1" =~ ^[0-9]+:[A-Za-z0-9_-]+$ && "$2" =~ ^(-?[0-9]+|@[A-Za-z0-9_]+)$ && ( -z "$3" || "$3" =~ ^[1-9][0-9]*$ ) ]]
 }
@@ -190,7 +256,7 @@ tg_request(){
     return 1
   fi
 
-  # Automatically pin the actual ZIP message after a successful upload.
+  # Automatically pin the uploaded kernel ZIP.
   if [[ "$method" == "sendDocument" ]]; then
     local message_id
     message_id=$(printf '%s' "$result" | python3 -c '
@@ -198,7 +264,8 @@ import json, sys
 r = json.load(sys.stdin).get("result", {})
 if r.get("document", {}).get("file_name", "").lower().endswith(".zip"):
     print(r.get("message_id", ""))
-' 2>/dev/null) || message_id=""
+' 2>/dev/null)
+
     if [[ "$message_id" =~ ^[1-9][0-9]*$ ]]; then
       if tg_request pinChatMessage 12 \
         --data-urlencode "chat_id=$TG_CHAT" \
@@ -210,7 +277,7 @@ if r.get("document", {}).get("file_name", "").lower().endswith(".zip"):
       fi
     fi
   fi
-  return 0
+
 }
 tg_escape(){ printf '%s' "$1" | sed -e 's/\&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
 tg_message(){
@@ -234,12 +301,13 @@ tg_document(){
 }
 tg_configure(){
   local token chat topic answer tmp
-  echo "Status notifications and flashable ZIPs will be sent to the selected Telegram chat/topic. Logs stay local."
-  echo "Use a private destination if the kernel or build information is confidential."
+  echo "Reports, logs and flashable ZIPs will be sent to the selected Telegram chat/topic."
+  echo "Use a private destination if the kernel source or logs are confidential."
   read -r -s -p 'Bot token (from BotFather; hidden): ' token || return 1
   printf '\n'
-  read -r -p 'Chat ID (numeric ID or @username): ' chat || return 1
-  read -r -p 'Topic ID (optional; leave blank for main chat): ' topic || return 1
+  read -r -p "Chat ID [$TG_DEFAULT_CHAT]: " chat || return 1
+  read -r -p "Topic ID [$TG_DEFAULT_TOPIC] (type none for main chat): " topic || return 1
+  chat=${chat:-$TG_DEFAULT_CHAT}; topic=${topic:-$TG_DEFAULT_TOPIC}
   [[ "$topic" != none ]] || topic=''
   tg_valid "$token" "$chat" "$topic" || { echo "Invalid token, chat ID or topic ID."; return 1; }
   printf 'Destination: %s | topic: %s\n' "$chat" "${topic:-main chat}"
@@ -250,7 +318,7 @@ tg_configure(){
   if ! (umask 077; printf '%s\n%s\n%s\n' "$token" "$chat" "$topic" > "$tmp") || ! chmod 600 "$tmp" || ! mv -fT -- "$tmp" "$TG_CONFIG"; then
     rm -f -- "$tmp"; echo "Could not save Telegram configuration."; return 1
   fi
-  echo "Telegram configuration saved to $TG_CONFIG (private, outside the workspace)."
+  echo "Telegram configuration saved (private, outside the workspace)."
   if tg_load && tg_message '<b>RyZeN | Notifications connected</b>
 Xiaomi Sweet · KARTHIK LAL'; then
     echo "Telegram test message sent."
