@@ -191,6 +191,28 @@ tg_request(){
     echo "Telegram $method was not accepted. Local files retained."
     return 1
   fi
+
+  # Automatically pin the actual ZIP message after a successful upload.
+  if [[ "$method" == "sendDocument" ]]; then
+    local message_id
+    message_id=$(printf '%s' "$result" | python3 -c '
+import json, sys
+r = json.load(sys.stdin).get("result", {})
+if r.get("document", {}).get("file_name", "").lower().endswith(".zip"):
+    print(r.get("message_id", ""))
+' 2>/dev/null) || message_id=""
+    if [[ "$message_id" =~ ^[1-9][0-9]*$ ]]; then
+      if tg_request pinChatMessage 12 \
+        --data-urlencode "chat_id=$TG_CHAT" \
+        --data-urlencode "message_id=$message_id" \
+        --data-urlencode "disable_notification=true"; then
+        echo "Telegram: Kernel ZIP pinned successfully."
+      else
+        echo "Telegram: ZIP uploaded, but pinning failed."
+      fi
+    fi
+  fi
+  return 0
 }
 tg_escape(){ printf '%s' "$1" | sed -e 's/\&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
 tg_message(){
@@ -214,8 +236,8 @@ tg_document(){
 }
 tg_configure(){
   local token chat topic answer tmp
-  echo "Reports, logs and flashable ZIPs will be sent to the selected Telegram chat/topic."
-  echo "Use a private destination if the kernel source or logs are confidential."
+  echo "Status notifications and flashable ZIPs will be sent to the selected Telegram chat/topic. Logs stay local."
+  echo "Use a private destination if the kernel or build information is confidential."
   read -r -s -p 'Bot token (from BotFather; hidden): ' token || return 1
   printf '\n'
   read -r -p "Chat ID [$TG_DEFAULT_CHAT]: " chat || return 1
@@ -275,9 +297,6 @@ tg_finish(){
   if (( rc == 0 )) && [[ -n "$PACKAGE_FILE" ]]; then
     tg_document "$PACKAGE_FILE" 'RyZeN | Flashable kernel ZIP' || true
   fi
-  [[ -z "$BUILD_LOG" ]] || tg_document "$BUILD_LOG" 'RyZeN | Full compilation log + CCACHE statistics' || true
-  [[ -z "$PACKAGE_LOG" ]] || tg_document "$PACKAGE_LOG" 'RyZeN | Packaging log' || true
-  [[ -z "$report" ]] || tg_document "$report" 'RyZeN | Build summary + CCACHE statistics' || true
 }
 
 run_operation(){
