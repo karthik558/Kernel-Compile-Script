@@ -163,8 +163,6 @@ clean_and_build(){ preflight && ensure_anykernel && rm -rf -- "$SRC/out" && time
 build_and_package(){ ensure_anykernel && timed_build && timed_package; }
 # Telegram is opt-in. Credentials stay outside the kernel repository and scripts.
 TG_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/ryzen/telegram.conf"
-TG_DEFAULT_CHAT='-1002529827551'
-TG_DEFAULT_TOPIC='34881'
 tg_valid(){
   [[ "$1" =~ ^[0-9]+:[A-Za-z0-9_-]+$ && "$2" =~ ^(-?[0-9]+|@[A-Za-z0-9_]+)$ && ( -z "$3" || "$3" =~ ^[1-9][0-9]*$ ) ]]
 }
@@ -240,9 +238,8 @@ tg_configure(){
   echo "Use a private destination if the kernel or build information is confidential."
   read -r -s -p 'Bot token (from BotFather; hidden): ' token || return 1
   printf '\n'
-  read -r -p "Chat ID [$TG_DEFAULT_CHAT]: " chat || return 1
-  read -r -p "Topic ID [$TG_DEFAULT_TOPIC] (type none for main chat): " topic || return 1
-  chat=${chat:-$TG_DEFAULT_CHAT}; topic=${topic:-$TG_DEFAULT_TOPIC}
+  read -r -p 'Chat ID (numeric ID or @username): ' chat || return 1
+  read -r -p 'Topic ID (optional; leave blank for main chat): ' topic || return 1
   [[ "$topic" != none ]] || topic=''
   tg_valid "$token" "$chat" "$topic" || { echo "Invalid token, chat ID or topic ID."; return 1; }
   printf 'Destination: %s | topic: %s\n' "$chat" "${topic:-main chat}"
@@ -253,7 +250,7 @@ tg_configure(){
   if ! (umask 077; printf '%s\n%s\n%s\n' "$token" "$chat" "$topic" > "$tmp") || ! chmod 600 "$tmp" || ! mv -fT -- "$tmp" "$TG_CONFIG"; then
     rm -f -- "$tmp"; echo "Could not save Telegram configuration."; return 1
   fi
-  echo "Telegram configuration saved (private, outside the workspace)."
+  echo "Telegram configuration saved to $TG_CONFIG (private, outside the workspace)."
   if tg_load && tg_message '<b>RyZeN | Notifications connected</b>
 Xiaomi Sweet · KARTHIK LAL'; then
     echo "Telegram test message sent."
