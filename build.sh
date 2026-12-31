@@ -211,7 +211,7 @@ timed_package(){
   local tick=$SECONDS rc=0 target
   local label=
   [[ "${RYZEN_PAYLOAD:-xz}" != xz ]] || label=XZ-
-  target="$DEST/RyZeN-Sweet-${label}$(date +%Y%m%d-%H%M%S).zip"
+  target="$DEST/RyZeN-Sweet-$(date +%Y%m%d-%H%M%S).zip"
   local package_log
   package_log=$(mktemp "$LOG/package-$(date +%Y%m%d-%H%M%S)-XXXXXX.log") || return 1
   PACKAGE_LOG=$package_log
