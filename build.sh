@@ -161,12 +161,135 @@ timed_package(){
 }
 clean_and_build(){ preflight && ensure_anykernel && rm -rf -- "$SRC/out" && timed_build && timed_package; }
 build_and_package(){ ensure_anykernel && timed_build && timed_package; }
+# Telegram is opt-in. Credentials stay outside the kernel repository and scripts.
+TG_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/ryzen/telegram.conf"
+TG_DEFAULT_CHAT='-1002529827551'
+TG_DEFAULT_TOPIC='34881'
+tg_valid(){
+  [[ "$1" =~ ^[0-9]+:[A-Za-z0-9_-]+$ && "$2" =~ ^(-?[0-9]+|@[A-Za-z0-9_]+)$ && ( -z "$3" || "$3" =~ ^[1-9][0-9]*$ ) ]]
+}
+tg_load(){
+  local -a fields=()
+  [[ -f "$TG_CONFIG" && ! -L "$TG_CONFIG" && -O "$TG_CONFIG" ]] || return 1
+  [[ "$(stat -c '%a' "$TG_CONFIG" 2>/dev/null)" =~ ^(600|400)$ ]] || { echo "Telegram config must be private (chmod 600)."; return 1; }
+  mapfile -t fields < "$TG_CONFIG" || return 1
+  (( ${#fields[@]} == 3 )) || return 1
+  tg_valid "${fields[0]}" "${fields[1]}" "${fields[2]}" || return 1
+  TG_BOT="${fields[0]}"; TG_CHAT="${fields[1]}"; TG_TOPIC="${fields[2]}"
+}
+tg_request(){
+  local method=$1 timeout=$2 result
+  shift 2
+  command -v curl >/dev/null && command -v python3 >/dev/null || { echo "Telegram requires curl and python3."; return 1; }
+  # Feed the secret-bearing URL to curl over stdin; do not expose it as an argument or in logs.
+  result=$(printf 'url = "https://api.telegram.org/bot%s/%s"\n' "$TG_BOT" "$method" |
+    curl -q --config - --silent --fail --connect-timeout 8 --max-time "$timeout" --request POST "$@" 2>/dev/null) || {
+      echo "Telegram $method failed (network, permissions, API or timeout). Local files retained."
+      return 1
+    }
+  if ! printf '%s' "$result" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("ok") is True else 1)' 2>/dev/null; then
+    echo "Telegram $method was not accepted. Local files retained."
+    return 1
+  fi
+}
+tg_escape(){ printf '%s' "$1" | sed -e 's/\&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+tg_message(){
+  local -a args=(--data-urlencode "chat_id=$TG_CHAT" --data-urlencode "parse_mode=HTML" --data-urlencode "text=$1")
+  [[ -z "$TG_TOPIC" ]] || args+=(--data-urlencode "message_thread_id=$TG_TOPIC")
+  tg_request sendMessage 12 "${args[@]}"
+}
+tg_document(){
+  local file=$1 caption=$2 size
+  [[ -s "$file" ]] || return 0
+  size=$(stat -c '%s' "$file") || return 1
+  if (( size > 50000000 )); then
+    echo "Telegram upload skipped: ${file##*/} exceeds the Bot API 50 MB limit."
+    tg_message "<b>Upload notice:</b> File too large for Telegram: <code>$(tg_escape "${file##*/}")</code>. Saved locally." || true
+    return 1
+  fi
+  local -a args=(--form-string "chat_id=$TG_CHAT" --form-string "caption=$caption" --form "document=@\"$file\"")
+  [[ -z "$TG_TOPIC" ]] || args+=(--form-string "message_thread_id=$TG_TOPIC")
+  printf 'Telegram: uploading %s...\n' "${file##*/}"
+  tg_request sendDocument 240 "${args[@]}"
+}
+tg_configure(){
+  local token chat topic answer tmp
+  echo "Reports, logs and flashable ZIPs will be sent to the selected Telegram chat/topic."
+  echo "Use a private destination if the kernel source or logs are confidential."
+  read -r -s -p 'Bot token (from BotFather; hidden): ' token || return 1
+  printf '\n'
+  read -r -p "Chat ID [$TG_DEFAULT_CHAT]: " chat || return 1
+  read -r -p "Topic ID [$TG_DEFAULT_TOPIC] (type none for main chat): " topic || return 1
+  chat=${chat:-$TG_DEFAULT_CHAT}; topic=${topic:-$TG_DEFAULT_TOPIC}
+  [[ "$topic" != none ]] || topic=''
+  tg_valid "$token" "$chat" "$topic" || { echo "Invalid token, chat ID or topic ID."; return 1; }
+  printf 'Destination: %s | topic: %s\n' "$chat" "${topic:-main chat}"
+  read -r -p 'Enable automatic uploads to this destination? Type ENABLE: ' answer || return 1
+  [[ "$answer" = ENABLE ]] || return 1
+  (umask 077; mkdir -p -- "$(dirname -- "$TG_CONFIG")") || return 1
+  tmp=$(mktemp "${TG_CONFIG}.XXXXXX") || return 1
+  if ! (umask 077; printf '%s\n%s\n%s\n' "$token" "$chat" "$topic" > "$tmp") || ! chmod 600 "$tmp" || ! mv -fT -- "$tmp" "$TG_CONFIG"; then
+    rm -f -- "$tmp"; echo "Could not save Telegram configuration."; return 1
+  fi
+  echo "Telegram configuration saved (private, outside the workspace)."
+  if tg_load && tg_message '<b>RyZeN | Notifications connected</b>
+Xiaomi Sweet · KARTHIK LAL'; then
+    echo "Telegram test message sent."
+  else echo "Settings saved, but test failed. Check your bot access and topic."; fi
+}
+tg_menu(){
+  local a
+  while true; do
+    printf '\n=== RyZeN TELEGRAM NOTIFICATIONS ===\n'
+    if tg_load; then printf 'Enabled | Chat: %s | Topic: %s\n' "$TG_CHAT" "${TG_TOPIC:-main}"; else echo 'Not configured / disabled'; fi
+    printf '%s\n' '01 Configure / enable Telegram' '02 Send test message' '03 Disable notifications (remove saved credentials)' '00 Back'
+    read -r -p 'Select: ' a || return 0
+    case "$a" in
+      1|01) tg_configure;;
+      2|02) if tg_load; then tg_message '<b>RyZeN | Telegram test</b>' && echo "Test message sent."; else echo "Configure Telegram first."; fi;;
+      3|03) read -r -p 'Remove stored Telegram credentials? Type DISABLE: ' a || return 0; if [[ "$a" = DISABLE ]]; then rm -f -- "$TG_CONFIG"; unset TG_BOT TG_CHAT TG_TOPIC; echo "Telegram disabled."; fi;;
+      0|00) return 0;;
+      *) echo "Invalid choice";;
+    esac
+  done
+}
+tg_start(){
+  local action=$1 branch commit
+  branch=$(git -C "$SRC" rev-parse --abbrev-ref HEAD 2>/dev/null || printf 'unknown')
+  commit=$(git -C "$SRC" rev-parse --short HEAD 2>/dev/null || printf 'unknown')
+  tg_message "$(printf '<b>RyZeN | OPERATION STARTED</b>\n\n<b>Device:</b> Xiaomi Sweet (ARM64)\n<b>Action:</b> %s\n<b>Branch:</b> <code>%s</code>\n<b>Commit:</b> <code>%s</code>\n<b>Jobs:</b> %s\n<b>Started:</b> %s\n\n<i>KARTHIK LAL · Ubuntu / Rosetta</i>' "$(tg_escape "$action")" "$(tg_escape "$branch")" "$(tg_escape "$commit")" "$JOBS" "$(date '+%Y-%m-%d %H:%M:%S %Z')")"
+}
+tg_finish(){
+  local rc=$1 action=$2 branch=$3 commit=$4 release=$5 started=$6 finished=$7 elapsed=$8 report=$9
+  local headline msg times='' size=''
+  if (( rc == 0 )); then headline='✓ RyZeN | SUCCESS'; else headline="✕ RyZeN | FAILED / CANCELLED (exit $rc)"; fi
+  [[ -z "$BUILD_SECONDS" ]] || times+=$'\n'"<b>Build:</b> $(duration "$BUILD_SECONDS")"
+  [[ -z "$PACKAGE_SECONDS" ]] || times+=$'\n'"<b>Packaging:</b> $(duration "$PACKAGE_SECONDS")"
+  if (( rc == 0 )) && [[ -n "$PACKAGE_FILE" && -s "$PACKAGE_FILE" ]]; then
+    size=$(du -h "$PACKAGE_FILE" | cut -f1)
+    times+=$'\n'"<b>Artifact:</b> <code>$(tg_escape "${PACKAGE_FILE##*/}")</code>"$'\n'"<b>ZIP size:</b> $(tg_escape "$size") · Integrity verified"
+  fi
+  msg=$(printf '<b>%s</b>\n\n<b>Device:</b> Xiaomi Sweet (ARM64)\n<b>Action:</b> %s\n<b>Branch / commit:</b> <code>%s / %s</code>\n<b>Kernel release (out):</b> <code>%s</code>\n<b>Compiler:</b> %s\n<b>Jobs:</b> %s\n\n<b>Started:</b> %s\n<b>Finished:</b> %s\n<b>Total time:</b> %s%s\n\n<i>RyZeN by KARTHIK LAL</i>' "$headline" "$(tg_escape "$action")" "$(tg_escape "$branch")" "$(tg_escape "$commit")" "$(tg_escape "$release")" "$(tg_escape "$KBUILD_COMPILER_STRING")" "$JOBS" "$(tg_escape "$started")" "$(tg_escape "$finished")" "$(duration "$elapsed")" "$times")
+  tg_message "$msg" || true
+  # Upload only the ZIP generated by this successful operation, never a stale package.
+  if (( rc == 0 )) && [[ -n "$PACKAGE_FILE" ]]; then
+    tg_document "$PACKAGE_FILE" 'RyZeN | Flashable kernel ZIP' || true
+  fi
+  [[ -z "$BUILD_LOG" ]] || tg_document "$BUILD_LOG" 'RyZeN | Full compilation log + CCACHE statistics' || true
+  [[ -z "$PACKAGE_LOG" ]] || tg_document "$PACKAGE_LOG" 'RyZeN | Packaging log' || true
+  [[ -z "$report" ]] || tg_document "$report" 'RyZeN | Build summary + CCACHE statistics' || true
+}
+
 run_operation(){
   local action=$1; shift
-  local started finished tick elapsed rc=0 status color report summary branch commit release bytes
+  local started finished tick elapsed rc=0 status color report summary branch commit release bytes tg_active=0
   BUILD_LOG=''; PACKAGE_LOG=''; PACKAGE_FILE=''; BUILD_SECONDS=''; PACKAGE_SECONDS=''
   CCACHE_STATS_FILE=$(mktemp "$LOG/ccache-$(date +%Y%m%d-%H%M%S)-XXXXXX.log") || return 1
   export CCACHE_STATSLOG="$CCACHE_STATS_FILE"
+  if [[ "$action" != "Generate defconfig" ]] && tg_load; then
+    tg_active=1
+    tg_start "$action" || true
+  fi
   started=$(date '+%Y-%m-%d %H:%M:%S %Z (%z)')
   tick=$SECONDS
   "$@" || rc=$?
@@ -204,6 +327,10 @@ run_operation(){
     [[ -z "$BUILD_LOG" ]] || printf '\n%s\n%s\n' '---------------- CCACHE PER-OPERATION STATISTICS ----------------' "$stats_text" >> "$BUILD_LOG"
   fi
   unset CCACHE_STATSLOG
+  if (( tg_active )); then
+    tg_finish "$rc" "$action" "$branch" "$commit" "$release" "$started" "$finished" "$elapsed" "$report" || true
+  fi
+  unset TG_BOT TG_CHAT TG_TOPIC
   return "$rc"
 }
 # Git actions are deliberately separate from builds. No implicit merge, rebase or push.
@@ -287,7 +414,7 @@ git_panel(){
 }
 while true; do
   printf '\n=== RyZeN KERNEL DEVELOPMENT PANEL | SWEET | Ubuntu/Rosetta | Jobs: %s ===\n' "$JOBS"
-  printf '%s\n' '01 Incremental build + ZIP' '02 Clean build + ZIP (confirmation)' '03 Package existing kernel' '04 Build and package' '05 Generate defconfig' '06 Cache stats' '07 Latest log' '08 Resources' '09 Set jobs' '10 Clone AnyKernel3' '11 Git status' '12 Repair Rosetta AOT cache' '13 Check toolchain' '14 Show detected CPU/RAM recommendation' '15 Git management' '00 Exit'
+  printf '%s\n' '01 Incremental build + ZIP' '02 Clean build + ZIP (confirmation)' '03 Package existing kernel' '04 Build and package' '05 Generate defconfig' '06 Cache stats' '07 Latest log' '08 Resources' '09 Set jobs' '10 Clone AnyKernel3' '11 Git status' '12 Repair Rosetta AOT cache' '13 Check toolchain' '14 Show detected CPU/RAM recommendation' '15 Git management' '16 Telegram notifications' '00 Exit'
   read -r -p 'Select: ' n || exit 0
   case "$n" in
     1|01) run_operation "Incremental kernel build + ZIP" build_and_package;;
@@ -305,6 +432,7 @@ while true; do
     13) preflight;;
     14) printf 'Online CPUs: %s\nAutomatic RAM-aware jobs: %s\nCurrent jobs: %s\n' "$MAX_JOBS" "$AUTO_JOBS" "$JOBS"; free -h;;
     15) git_panel;;
+    16) tg_menu;;
     0|00) exit 0;;
     *) echo 'Invalid choice';;
   esac
