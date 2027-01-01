@@ -304,8 +304,8 @@ tg_document(){
 }
 tg_configure(){
   local token chat topic answer tmp
-  echo "Reports, logs and flashable ZIPs will be sent to the selected Telegram chat/topic."
-  echo "Use a private destination if the kernel source or logs are confidential."
+  echo "Build start and finish notices go to the selected Telegram chat/topic. Successful ZIPs are uploaded and pinned."
+  echo "Build logs stay local. The bot needs permission to send files and pin messages."
   read -r -s -p 'Bot token (from BotFather; hidden): ' token || return 1
   printf '\n'
   read -r -p "Chat ID [$TG_DEFAULT_CHAT]: " chat || return 1
